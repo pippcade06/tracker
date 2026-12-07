@@ -230,7 +230,7 @@ body.has-timer .toast { bottom: calc(var(--tabbar) + env(safe-area-inset-bottom)
 .day-strip { display: flex; gap: 6px; margin: 14px 0; overflow-x: auto; scrollbar-width: none; }
 .day-strip::-webkit-scrollbar { display: none; }
 .day-chip {
-  flex: 1 0 44px; display: flex; flex-direction: column; align-items: center; gap: 2px;
+  flex: 1 0 40px; display: flex; flex-direction: column; align-items: center; gap: 2px;
   padding: 8px 0 7px; border-radius: 16px; border: var(--card-border);
   background: var(--card); box-shadow: var(--shadow); color: var(--muted); font-size: .75rem; font-weight: 600;
 }
@@ -582,3 +582,50 @@ a.btn { color: var(--text); }
 .extra-form { display: flex; gap: 8px; margin: 10px 0 0; }
 .extra-form .text { flex: 1; min-width: 0; height: 52px; }
 .extra-form .btn { flex: none; }
+
+/* ============ v2.5: My workouts, weekly routine, daily tasks ============ */
+.icon-spacer { width: 48px; flex: none; }
+.dot.plan { box-shadow: inset 0 0 0 1.5px var(--muted); }
+.day-chip.active .dot.plan { box-shadow: inset 0 0 0 1.5px var(--accent-ink); }
+.day-title { min-width: 0; }
+.day-title h3 { overflow-wrap: anywhere; }
+.change-btn { min-height: 44px; padding: 0 16px; flex: none; }
+.change-btn.on { background: var(--accent-soft); color: var(--accent); }
+.picker { box-shadow: inset 0 0 0 2px var(--accent), var(--shadow); }
+.picker .opts { margin-top: 10px; }
+.opt.two-line { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 1px; padding: 8px 14px; }
+.opt.two-line span { font-size: .82rem; font-weight: 550; opacity: .75; }
+.pick-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.pick-chips .chip-btn { padding: 0 16px; }
+.intro ol { margin: 8px 0 4px; padding-left: 20px; }
+.intro li { margin: 4px 0; }
+.link-row { display: flex; flex-wrap: wrap; column-gap: 18px; }
+.lib-btn { margin-top: 28px; }
+.wk-card { width: 100%; display: flex; align-items: center; gap: 12px; text-align: left; color: var(--text); font: inherit; }
+.wk-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.wk-main b { font-size: 1.08rem; overflow-wrap: anywhere; }
+.routine { padding-top: 12px; padding-bottom: 8px; }
+.rt-row { display: flex; align-items: center; gap: 12px; padding: 6px 0; border-top: 1px solid var(--line); }
+.rt-day { width: 44px; flex: none; font-weight: 750; }
+.wf-ex { padding: 12px; }
+.wf-ex-head { display: flex; align-items: center; gap: 8px; }
+.wf-ex-head .text { flex: 1; min-width: 0; height: 52px; }
+.wf-ex-head .select { flex: 1; }
+.wf-ex-head .wf-min { flex: 0 0 72px; padding: 0 6px; }
+.wf-ex-head .unit { width: auto; }
+.wf-n {
+  width: 26px; height: 26px; flex: none; border-radius: 50%;
+  background: var(--accent-soft); color: var(--accent); font-weight: 800; font-size: .85rem;
+  display: flex; align-items: center; justify-content: center;
+}
+.wf-grid { display: grid; grid-template-columns: 1fr 1.25fr 1.25fr; gap: 8px; }
+.wf-grid .field-label { margin-top: 10px; }
+.wf-grid .text, .wf-grid .select { height: 50px; width: 100%; padding: 0 8px; }
+.text.center { text-align: center; font-weight: 750; }
+.wf-notes { margin-top: 8px; height: 48px; font-size: .95rem; }
+.wf-actions { margin-top: 20px; }
+.label-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; }
+.label-row .section-label { margin-bottom: 6px; }
+.label-row .link-btn { margin-bottom: 2px; }
+.task-row { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--line); margin-top: 8px; padding-top: 4px; }
+.tasks-edit > .btn.primary { margin-top: 14px; }

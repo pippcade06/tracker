@@ -1,15 +1,15 @@
 'use strict';
 /* =====================================================================
-   Goals & Training Tracker — version 2.4
+   Goals & Training Tracker — version 2.5
    Everything is stored on this device (browser "localStorage").
-   Sections:  1 settings · 2 helpers · 3 storage · 4 plan import
+   Sections:  1 settings · 2 helpers · 3 storage · 4 my workouts & routine
               5 training · 6 cardio · 7 rest timer · 8 checklist
               9 goals & to-do · 10 progress & weekly check-in
               11 more/backup · 12 drawing & events
    ===================================================================== */
 
 /* ---------- 1. Settings ---------- */
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.5.0';
 const STORE_KEY = 'tracker.data.v1'; // (name kept from v1 so your data carries over)
 const UI_KEY = 'tracker.ui.v1';
 const BACKUP_KEY = 'tracker.lastBackup';
@@ -83,8 +83,28 @@ function blankData() {
     myBlocks: {}, // v2.4: schedule blocks YOU added, per day (re-importing a plan never touches these)
     times: [],    // v2.2: time goals ("out by 8:30") and what time you actually did it
     lock: null,   // v2.2: scrambled copy of your private-list PIN (never the PIN itself)
+    workouts: [], // v2.5: workouts you saved (name, exercises, cardio)
+    routine: {},  // v2.5: which workout you usually do each weekday (0 = Sun … 6 = Sat)
+    dayPick: {},  // v2.5: the workout you picked (or started) on a specific day
+    tasks: [{ id: 'steps', text: 'Walk 10,000 steps', days: [0, 1, 2, 3, 4, 5, 6], created: '' }], // v2.5: your daily tasks
+    rblocks: [],  // v2.5: schedule blocks that repeat (e.g. class every Mon/Wed/Fri)
   };
 }
+// One exercise or cardio entry, cleaned up (used for workouts and picked days).
+function cleanExercise(e) {
+  return {
+    ...e,
+    name: String(e.name).replace(/\s+/g, ' ').trim(),
+    sets: Number.isInteger(Number(e.sets)) && Number(e.sets) >= 1 ? Number(e.sets) : 3,
+    reps: String(e.reps ?? ''),
+    restSec: Number(e.restSec) >= 0 ? Number(e.restSec) : 90,
+    notes: typeof e.notes === 'string' ? e.notes : '',
+  };
+}
+function cleanCardio(c) {
+  return { type: String(c.type || 'other'), minutes: String(c.minutes ?? ''), notes: typeof c.notes === 'string' ? c.notes : '', ...(c.optional ? { optional: true } : {}) };
+}
+const okDays = (a) => (Array.isArray(a) ? a.filter((n) => Number.isInteger(n) && n >= 0 && n <= 6) : [0, 1, 2, 3, 4, 5, 6]);
 // Cleans up data loaded from storage or a backup file so a bad entry can't crash the app.
 function normalizeData(d) {
   const out = blankData();
@@ -135,6 +155,37 @@ function normalizeData(d) {
       if (list.length) out.myBlocks[k] = list;
     }
   }
+  // v2.5: your own workouts, weekly routine, picked days, daily tasks, repeating blocks
+  const isEx = (e) => isObj(e) && typeof e.name === 'string' && e.name.trim();
+  const isCardio = (c) => isObj(c) && typeof c.type === 'string';
+  if (Array.isArray(d.workouts)) {
+    out.workouts = d.workouts.filter((w) => isObj(w) && w.id && typeof w.name === 'string').map((w) => ({
+      id: String(w.id), name: w.name,
+      exercises: (Array.isArray(w.exercises) ? w.exercises : []).filter(isEx).map(cleanExercise),
+      cardio: (Array.isArray(w.cardio) ? w.cardio : []).filter(isCardio).map(cleanCardio),
+    }));
+  }
+  if (isObj(d.routine)) {
+    for (const [k, v] of Object.entries(d.routine)) if (/^[0-6]$/.test(k) && typeof v === 'string' && v) out.routine[k] = v;
+  }
+  if (isObj(d.dayPick)) {
+    for (const [k, v] of Object.entries(d.dayPick)) {
+      if (!isDateKey(k) || !isObj(v)) continue;
+      out.dayPick[k] = {
+        wid: typeof v.wid === 'string' ? v.wid : null, name: typeof v.name === 'string' ? v.name : '',
+        exercises: (Array.isArray(v.exercises) ? v.exercises : []).filter(isEx).map(cleanExercise),
+        cardio: (Array.isArray(v.cardio) ? v.cardio : []).filter(isCardio).map(cleanCardio),
+      };
+    }
+  }
+  if (Array.isArray(d.tasks)) {
+    out.tasks = d.tasks.filter((x) => isObj(x) && x.id && typeof x.text === 'string' && x.text.trim())
+      .map((x) => ({ id: String(x.id), text: x.text, days: okDays(x.days), created: isDateKey(x.created) ? x.created : '' }));
+  }
+  if (Array.isArray(d.rblocks)) {
+    out.rblocks = d.rblocks.filter((b) => isObj(b) && b.id && isHM(b.start) && typeof b.label === 'string')
+      .map((b) => ({ id: String(b.id), start: b.start, end: isHM(b.end) ? b.end : '', label: b.label, locked: b.locked === true, days: okDays(b.days), created: isDateKey(b.created) ? b.created : '' }));
+  }
   if (isObj(d.lock) && typeof d.lock.hash === 'string' && typeof d.lock.salt === 'string') out.lock = { hash: d.lock.hash, salt: d.lock.salt };
   return out;
 }
@@ -159,10 +210,14 @@ function save() {
 
 // Small things about the screen itself (which tab is open, open forms, the running timer).
 const ui = {
-  tab: 'train', planWeek: null, trainDate: null, openEx: null, checkDate: null,
-  todoFilter: 'All', todoCat: 'Personal', planDraft: '',
+  tab: 'train', trainDate: null, openEx: null, checkDate: null,
+  todoFilter: 'All', todoCat: 'Personal',
   cardioForm: null, goalForm: null, sumWeek: null, weighOpen: false,
   exForm: null, timeForm: null, pin: null, privView: false, blockForm: null,
+  trainView: null, // 'lib' = the "My workouts" screen
+  wf: null,        // the workout you're editing
+  pickOpen: null,  // date whose "Change workout" list is open
+  taskEdit: false, taskForm: null, // editing your daily tasks
 };
 let savedUi = {};
 try { savedUi = JSON.parse(localStorage.getItem(UI_KEY)) || {}; } catch (e) { savedUi = {}; }
@@ -181,260 +236,13 @@ function saveUi() {
 }
 
 const drafts = {};        // what's typed in each exercise's weight/reps boxes
-let importResult = null;  // message shown after importing a plan
 let undoFn = null;        // what "Undo" in the toast does
 
-/* ---------- 4. Weekly plan import & validation ---------- */
-function parsePlanText(text) {
-  let t = String(text || '').trim();
-  if (!t) return { errors: ['The box is empty. Copy the plan from your coach and paste it in first.'], warnings: [] };
-  const warnings = [];
-  t = t.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```$/, '').trim(); // remove ``` code fences
-  const first = t.indexOf('{');
-  const last = t.lastIndexOf('}');
-  if (first === -1 || last <= first) {
-    return { errors: ["I couldn't find a plan in that text. A plan starts with { and ends with }."], warnings };
-  }
-  if (first > 0 || last < t.length - 1) warnings.push('Ignored some extra text before or after the plan.');
-  t = t.slice(first, last + 1);
-
-  let obj;
-  try { obj = JSON.parse(t); } catch (e) {
-    try {
-      obj = JSON.parse(t.replace(/[“”]/g, '"').replace(/[‘’]/g, "'"));
-      warnings.push('Fixed curly “smart quotes” in the pasted text.');
-    } catch (e2) {
-      return { errors: [jsonErrorMessage(e, t)], warnings };
-    }
-  }
-  return validatePlanObject(obj, warnings);
-}
-
-function jsonErrorMessage(err, text) {
-  const msg = String((err && err.message) || '');
-  let line = null;
-  let m = msg.match(/line (\d+)/i);
-  if (m) line = Number(m[1]);
-  else if ((m = msg.match(/position (\d+)/i))) line = text.slice(0, Number(m[1])).split('\n').length;
-  let where = '';
-  if (line) {
-    const src = (text.split('\n')[line - 1] || '').trim().slice(0, 70);
-    where = ` The problem is around line ${line}${src ? `: “${src}”` : ''}.`;
-  }
-  return `That text isn't valid JSON (the plan format).${where} Usually it's a missing comma, a missing quote mark, or the copy got cut off. Try copying the whole plan again.`;
-}
-
-function validatePlanObject(o, warnings = []) {
-  const errors = [];
-  const isText = (v) => typeof v === 'string' && v.trim() !== '';
-  const txt = (v) => (v === undefined || v === null ? '' : String(v).trim());
-  const isList = (v) => v === undefined || v === null || Array.isArray(v);
-  const list = (v) => (Array.isArray(v) ? v : []);
-
-  if (!o || typeof o !== 'object' || Array.isArray(o)) {
-    return { errors: ['The plan should be one { … } block with "week", "title" and "days" inside.'], warnings };
-  }
-  if (!isDateKey(o.week)) errors.push(`"week" should be the first date of the week, like "2026-11-16" (got ${show(o.week)}).`);
-  if (o.title !== undefined && typeof o.title !== 'string') errors.push('"title" should be text in quotes, like "Back Recovery Week".');
-  if (!isList(o.rules)) errors.push('"rules" should be a list in [ ] brackets.');
-  const rules = list(o.rules).map(txt).filter(Boolean);
-  // "07:30" (or "7:30") → "07:30"; anything else → null
-  const hm = (v) => {
-    const m = String(v ?? '').trim().match(/^(\d{1,2}):(\d{2})$/);
-    if (!m) return null;
-    const out = `${pad(Number(m[1]))}:${m[2]}`;
-    return isHM(out) ? out : null;
-  };
-  const given = (v) => v !== undefined && v !== null && v !== '';
-  let targets = null;
-  if (given(o.targets)) {
-    if (typeof o.targets !== 'object' || Array.isArray(o.targets)) {
-      errors.push('"targets" should be written as { … }, like {"bedtime": "22:30", "wake": "06:30"}.');
-    } else {
-      targets = {};
-      for (const k of ['calories', 'proteinG', 'weeklyLossLb']) {
-        if (!given(o.targets[k])) continue;
-        const n = Number(o.targets[k]);
-        if (!Number.isFinite(n)) errors.push(`"targets" → "${k}" should be a number (got ${show(o.targets[k])}).`);
-        else targets[k] = n;
-      }
-      for (const k of ['bedtime', 'wake']) {
-        if (!given(o.targets[k])) continue;
-        const v = hm(o.targets[k]);
-        if (!v) errors.push(`"targets" → "${k}" should be a 24-hour time like "22:30" (got ${show(o.targets[k])}).`);
-        else targets[k] = v;
-      }
-    }
-  }
-  if (!Array.isArray(o.days) || !o.days.length) errors.push('"days" should be a list in [ ] brackets with at least one day.');
-
-  const days = [];
-  const seen = new Set();
-  list(o.days).forEach((d, i) => {
-    const where = `Day ${i + 1}` + (d && isText(d.name) ? ` (“${d.name.trim()}”)` : '');
-    if (!d || typeof d !== 'object' || Array.isArray(d)) { errors.push(`${where} isn't written as { … }.`); return; }
-    if (!isDateKey(d.date)) {
-      errors.push(`${where}: "date" should look like "2026-11-16" (got ${show(d.date)}).`);
-    } else {
-      if (seen.has(d.date)) warnings.push(`${where}: the date ${d.date} is used by more than one day.`);
-      seen.add(d.date);
-      if (isDateKey(o.week) && (d.date < o.week || d.date > addDays(o.week, 6))) warnings.push(`${where}: ${d.date} isn't inside the week starting ${o.week}.`);
-    }
-    if (!isText(d.name)) errors.push(`${where}: needs a "name", like "Upper Strength".`);
-
-    if (!isList(d.exercises)) errors.push(`${where}: "exercises" should be a list in [ ] brackets (use [] if there are none).`);
-    const exercises = [];
-    list(d.exercises).forEach((e, j) => {
-      const w = `${where}, exercise ${j + 1}` + (e && isText(e.name) ? ` (“${e.name.trim()}”)` : '');
-      if (!e || typeof e !== 'object' || Array.isArray(e)) { errors.push(`${w} isn't written as { … }.`); return; }
-      if (!isText(e.name)) errors.push(`${w}: needs a "name".`);
-      const sets = Number(e.sets);
-      if (!Number.isInteger(sets) || sets < 1 || sets > 20) errors.push(`${w}: "sets" should be a whole number like 3 (got ${show(e.sets)}).`);
-      if (txt(e.reps) === '') errors.push(`${w}: needs "reps", like "8-10".`);
-      let rest = e.restSec;
-      if (rest === undefined || rest === null || rest === '') {
-        rest = 90;
-        warnings.push(`${w}: no "restSec", so the rest timer will use 90 seconds.`);
-      } else if (!Number.isFinite(Number(rest)) || Number(rest) < 0 || Number(rest) > 900) {
-        errors.push(`${w}: "restSec" should be a number of seconds, like 120 (got ${show(e.restSec)}).`);
-      }
-      if (isText(e.name) && /dead\s*-?lift|\brdl\b/i.test(e.name)) {
-        warnings.push(`${w}: this is a deadlift. Your notes say no deadlifts while your back heals, so double-check with your coach.`);
-      }
-      exercises.push({ name: txt(e.name), sets, reps: txt(e.reps), restSec: Math.round(Number(rest)) || 0, start: txt(e.start), notes: txt(e.notes) });
-    });
-
-    if (!isList(d.cardio)) errors.push(`${where}: "cardio" should be a list in [ ] brackets (use [] if there is none).`);
-    const cardio = [];
-    list(d.cardio).forEach((c, j) => {
-      const w = `${where}, cardio ${j + 1}`;
-      if (!c || typeof c !== 'object' || Array.isArray(c)) { errors.push(`${w} isn't written as { … }.`); return; }
-      if (!isText(c.type)) errors.push(`${w}: needs a "type", like "bike".`);
-      cardio.push({ type: txt(c.type), minutes: txt(c.minutes), optional: c.optional === true, notes: txt(c.notes) });
-    });
-
-    if (!isList(d.checklist)) errors.push(`${where}: "checklist" should be a list in [ ] brackets.`);
-    const checklist = list(d.checklist).map(txt).filter(Boolean);
-
-    if (!isList(d.schedule)) errors.push(`${where}: "schedule" should be a list in [ ] brackets (or leave it out).`);
-    const schedule = [];
-    list(d.schedule).forEach((b, j) => {
-      const w = `${where}, schedule block ${j + 1}` + (b && isText(b.label) ? ` (“${b.label.trim()}”)` : '');
-      if (!b || typeof b !== 'object' || Array.isArray(b)) { errors.push(`${w} isn't written as { … }.`); return; }
-      const start = hm(b.start);
-      if (!start) errors.push(`${w}: "start" should be a 24-hour time like "07:30" (got ${show(b.start)}).`);
-      let end = '';
-      if (given(b.end)) {
-        end = hm(b.end);
-        if (!end) errors.push(`${w}: "end" should be a 24-hour time like "08:30" (got ${show(b.end)}), or leave it out.`);
-      }
-      if (!isText(b.label)) errors.push(`${w}: needs a "label", like "Study: Analysis".`);
-      if (given(b.locked) && typeof b.locked !== 'boolean') warnings.push(`${w}: "locked" should be true or false, so it was treated as false.`);
-      schedule.push({ start: start || '', end: end || '', label: txt(b.label), locked: b.locked === true });
-    });
-    schedule.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
-
-    // "meals" and "mealTotals" from the coach are accepted but not used (you turned meals off).
-
-    const type = isText(d.type) ? d.type.trim().toLowerCase() : exercises.length ? 'lift' : cardio.length ? 'cardio' : 'rest';
-    days.push({ date: d.date, name: txt(d.name), type, exercises, cardio, checklist, schedule });
-  });
-
-  if (errors.length) return { errors, warnings };
-  days.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-  return {
-    plan: { week: o.week, title: isText(o.title) ? o.title.trim() : `Week of ${niceDate(o.week)}`, rules, days, ...(targets ? { targets } : {}) },
-    errors: [],
-    warnings,
-  };
-}
-
-function savePlan(plan) {
-  const replaced = !!data.plans[plan.week];
-  plan.importedAt = Date.now();
-  data.plans[plan.week] = plan;
-  save();
-  ui.planWeek = null;
-  ui.trainDate = null;
-  ui.openEx = null;
-  return replaced;
-}
-
-function importPlanText(text) {
-  const res = parsePlanText(text);
-  if (res.errors.length) {
-    importResult = { ok: false, errors: res.errors, warnings: res.warnings };
-  } else {
-    const replaced = savePlan(res.plan);
-    const nEx = res.plan.days.reduce((n, d) => n + d.exercises.length, 0);
-    importResult = {
-      ok: true,
-      msg: `${replaced ? 'Replaced' : 'Imported'} “${res.plan.title}”: ${res.plan.days.length} days, ${nEx} exercises.`,
-      warnings: res.warnings,
-    };
-    ui.planDraft = '';
-  }
-  render();
-  const el = $('#import-result');
-  if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-}
-
-// An example week (for trying the app out) that starts on this week's Monday.
-function examplePlan() {
-  const mon = mondayOf(todayKey());
-  const D = (i) => addDays(mon, i);
-  return {
-    week: mon,
-    title: 'Example Week (try it out)',
-    rules: ['Pain during an exercise must stay at 3/10 or less', 'Pick dumbbells up from waist height'],
-    days: [
-      { date: D(0), name: 'Upper A', type: 'lift', exercises: [
-        { name: 'Machine chest press', sets: 3, reps: '8-10', restSec: 150, start: '3-4 reps in reserve', notes: 'Back flat on pad' },
-        { name: 'Seated cable row', sets: 3, reps: '10-12', restSec: 90, start: 'Moderate', notes: 'Chest tall, no rounding' },
-        { name: 'Seated dumbbell lateral raise', sets: 3, reps: '12-15', restSec: 60, start: 'Light', notes: '' },
-      ], cardio: [{ type: 'bike', minutes: '10-20', optional: true, notes: 'Easy' }], checklist: ['Walk 10,000 steps', 'Back pain today'] },
-      { date: D(1), name: 'Easy Bike', type: 'cardio', exercises: [], cardio: [{ type: 'bike', minutes: '25-35', notes: 'Conversational pace' }], checklist: ['Walk 10,000 steps', 'Heat on back 15-20 min'] },
-      { date: D(2), name: 'Rest', type: 'rest', exercises: [], cardio: [], checklist: ['Walk 10,000 steps'] },
-      { date: D(3), name: 'Zone 2 Row', type: 'cardio', exercises: [], cardio: [{ type: 'row', minutes: '30', notes: '120-140 bpm' }], checklist: ['Walk 10,000 steps'] },
-      { date: D(4), name: 'Upper B', type: 'lift', exercises: [
-        { name: 'Machine shoulder press', sets: 3, reps: '8-10', restSec: 150, start: '3 reps in reserve', notes: '' },
-        { name: 'Lat pulldown', sets: 3, reps: '10-12', restSec: 90, start: '', notes: '' },
-        { name: 'Cable curl', sets: 2, reps: '10-12', restSec: 60, start: '', notes: '' },
-        { name: 'Triceps pushdown', sets: 2, reps: '10-12', restSec: 60, start: '', notes: '' },
-      ], cardio: [], checklist: ['Walk 10,000 steps'] },
-      { date: D(5), name: 'Arms & Core', type: 'lift', exercises: [
-        { name: 'Preacher curl machine', sets: 3, reps: '10-12', restSec: 60, start: '', notes: '' },
-        { name: 'Bird dog', sets: 3, reps: '8 each side', restSec: 45, start: 'Bodyweight (enter 0)', notes: 'Slow and controlled' },
-      ], cardio: [], checklist: ['Walk 10,000 steps'] },
-      { date: D(6), name: 'Long Bike', type: 'cardio', exercises: [], cardio: [{ type: 'bike', minutes: '45-60', notes: 'Zone 2' }], checklist: ['Walk 10,000 steps'] },
-    ],
-  };
-}
-
-/* ---------- 5. Training ---------- */
+/* ---------- 4. My workouts & weekly routine ----------
+   You save workouts (like "Upper A") and pick which one you usually do on each weekday.
+   On the Train tab, any single day can be switched to a different workout, or to rest. */
 const planList = () => Object.values(data.plans).sort((a, b) => (a.week < b.week ? -1 : 1));
-
-// Which plan to show: the one covering today, else the next upcoming one, else the latest.
-function defaultPlan() {
-  const plans = planList();
-  if (!plans.length) return null;
-  const t = todayKey();
-  return plans.find((p) => p.days.some((d) => d.date === t))
-    || plans.find((p) => p.week <= t && t < addDays(p.week, 7))
-    || plans.find((p) => p.week > t)
-    || plans[plans.length - 1];
-}
-const activePlan = () => (ui.planWeek && data.plans[ui.planWeek]) || defaultPlan();
-
-function activeDay(plan) {
-  const t = todayKey();
-  return plan.days.find((d) => d.date === ui.trainDate)
-    || plan.days.find((d) => d.date === t)
-    || plan.days.find((d) => d.date > t)
-    || plan.days[0];
-}
-
-// The plan day for a date (newest imported plan wins if two cover the same day).
+// Old coach plans (from before v2.5) still show on the days they covered.
 function planDayFor(date) {
   const plans = Object.values(data.plans).sort((a, b) => (b.importedAt || 0) - (a.importedAt || 0));
   for (const p of plans) {
@@ -443,7 +251,181 @@ function planDayFor(date) {
   }
   return null;
 }
+const REST_NAME = 'Rest day';
+const workoutById = (id) => data.workouts.find((w) => w.id === id) || null;
+const copyList = (a) => (a || []).map((x) => ({ ...x }));
+const routineFor = (date) => workoutById(data.routine[fromKey(date).getDay()]);
+// What's planned for a date. In order: what you picked for that day, an old coach plan
+// (past days, or days your routine leaves empty), then your weekly routine.
+function dayBase(date) {
+  const blank = { date, name: '', exercises: [], cardio: [], checklist: [], schedule: [], source: null, wid: null };
+  const pick = data.dayPick[date];
+  if (pick) return { ...blank, name: pick.name, exercises: pick.exercises, cardio: pick.cardio, source: 'pick', wid: pick.wid };
+  const w = routineFor(date);
+  const pd = planDayFor(date);
+  if (pd && (date < todayKey() || !w)) {
+    return {
+      ...blank, name: pd.name, exercises: pd.exercises || [], cardio: pd.cardio || [],
+      checklist: pd.checklist || [], schedule: Array.isArray(pd.schedule) ? pd.schedule : [], source: 'plan',
+    };
+  }
+  if (w) return { ...blank, name: w.name, exercises: w.exercises, cardio: w.cardio, source: 'routine', wid: w.id };
+  return blank;
+}
+// The day as the Train tab shows it (including your changes to that day).
+function trainDay(date) {
+  const b = dayBase(date);
+  const exs = exercisesOn(date, b);
+  const type = exs.length ? 'lift' : b.cardio.length ? 'cardio' : b.source && b.name ? 'rest' : 'none';
+  return { ...b, type };
+}
+// Once you start a routine day, keep that day's list as it was,
+// so editing the workout later doesn't change days you already did.
+function freezeDay(date) {
+  if (data.dayPick[date]) return;
+  const b = dayBase(date);
+  if (b.source === 'routine') data.dayPick[date] = { wid: b.wid, name: b.name, exercises: copyList(b.exercises), cardio: copyList(b.cardio) };
+}
+function pickWorkout(date, wid) {
+  const w = workoutById(wid);
+  if (!w) return false;
+  data.dayPick[date] = { wid: w.id, name: w.name, exercises: copyList(w.exercises), cardio: copyList(w.cardio) };
+  return true;
+}
+const workoutLine = (w) => [
+  w.exercises.length ? plural(w.exercises.length, 'exercise') : '',
+  ...w.cardio.map((c) => `${cap(c.type)}${c.minutes ? ` ${c.minutes} min` : ''}`),
+].filter(Boolean).join(' · ') || 'Empty';
+const blankEx = () => ({ name: '', sets: '3', reps: '8-12', restSec: 90, notes: '' });
+const REST_OPTIONS = [30, 45, 60, 75, 90, 120, 150, 180, 210, 240];
+const restOpts = (sel) => [...new Set([...REST_OPTIONS, Number(sel) || 90])].sort((a, b) => a - b)
+  .map((x) => `<option value="${x}" ${Number(sel) === x ? 'selected' : ''}>${fmtSec(x)}</option>`).join('');
 
+// Workouts from old coach plans that aren't in "My workouts" yet.
+function planWorkoutsToCopy() {
+  const have = new Set(data.workouts.map((w) => norm(w.name)));
+  const out = [];
+  for (const p of planList().reverse()) {
+    for (const d of p.days) {
+      if (!(d.exercises || []).length && !(d.cardio || []).length) continue;
+      const k = norm(d.name);
+      if (!k || have.has(k)) continue;
+      have.add(k);
+      out.push({
+        id: uid(), name: d.name,
+        exercises: d.exercises.map((e) => cleanExercise({
+          name: e.name, sets: e.sets, reps: e.reps, restSec: e.restSec,
+          notes: [e.start ? `Start: ${e.start}` : '', e.notes || ''].filter(Boolean).join('. '),
+        })),
+        cardio: (d.cardio || []).map(cleanCardio),
+      });
+    }
+  }
+  return out;
+}
+
+function renderLibrary() {
+  if (ui.wf) return renderWorkoutForm(ui.wf);
+  let h = `<section class="week-head">
+    <button class="icon-btn" data-action="lib-close" aria-label="Back to Train">‹</button>
+    <div class="week-title"><h2>My workouts</h2><div class="muted small">Your workouts and weekly routine</div></div>
+    <span class="icon-spacer"></span>
+  </section>`;
+  h += '<h4 class="section-label">Workouts</h4>';
+  h += data.workouts.length ? data.workouts.map((w) => `<button class="card wk-card" data-action="wf-edit" data-id="${esc(w.id)}">
+      <span class="wk-main"><b>${esc(w.name)}</b><span class="muted small">${esc(workoutLine(w))}</span></span><span class="edit-ico">Edit ›</span></button>`).join('')
+    : '<p class="muted small">No workouts yet. Make one for each kind of day you do, like “Upper A”, “Legs”, or “Easy bike”.</p>';
+  h += '<button class="btn primary full" data-action="wf-new">+ New workout</button>';
+  const fromPlans = planWorkoutsToCopy();
+  if (fromPlans.length) h += `<button class="link-btn" data-action="wf-copy-plans">Copy ${plural(fromPlans.length, 'workout')} from your old coach plans</button>`;
+  h += `<h4 class="section-label">Weekly routine</h4>
+    <div class="card routine"><p class="muted small" style="margin-top:0">What you usually do each day. It fills in the Train tab by itself, and you can still change any single day there.</p>
+    ${[1, 2, 3, 4, 5, 6, 0].map((n) => `<div class="rt-row"><span class="rt-day">${DOW[n]}</span>
+      <select class="select" data-routine="${n}" aria-label="${DOW[n]}">
+        <option value="">Rest / nothing</option>
+        ${data.workouts.map((w) => `<option value="${esc(w.id)}" ${data.routine[n] === w.id ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}
+      </select></div>`).join('')}
+    </div>`;
+  return h;
+}
+
+function renderWorkoutForm(f) {
+  let h = `<section class="week-head">
+    <button class="icon-btn" data-action="wf-cancel" aria-label="Back">‹</button>
+    <div class="week-title"><h2>${f.id ? 'Edit workout' : 'New workout'}</h2></div>
+    <span class="icon-spacer"></span>
+  </section>
+  <div class="card">
+    <label class="field-label" for="wf-name" style="margin-top:0">Name</label>
+    <input class="text" id="wf-name" type="text" data-wf="name" value="${esc(f.name)}" placeholder="e.g. Upper A, Legs, Easy bike" maxlength="40" autocomplete="off">
+  </div>
+  <h4 class="section-label">Exercises</h4>`;
+  h += f.exercises.map((e, i) => `<div class="card wf-ex">
+      <div class="wf-ex-head"><span class="wf-n">${i + 1}</span>
+        <input class="text" type="text" list="ex-names" data-wfx="${i}" data-k="name" value="${esc(e.name)}" placeholder="Exercise name" maxlength="60" autocomplete="off" aria-label="Exercise ${i + 1} name">
+        <button class="icon-btn small" data-action="wf-up" data-i="${i}" ${i ? '' : 'disabled'} aria-label="Move up">↑</button>
+        <button class="icon-btn small danger" data-action="wf-ex-del" data-i="${i}" aria-label="Remove exercise ${i + 1}">✕</button>
+      </div>
+      <div class="wf-grid">
+        <label><span class="field-label">Sets</span><input class="text center" type="number" inputmode="numeric" min="1" max="20" step="1" data-wfx="${i}" data-k="sets" value="${esc(e.sets)}"></label>
+        <label><span class="field-label">Reps</span><input class="text center" type="text" data-wfx="${i}" data-k="reps" value="${esc(e.reps)}" placeholder="8-10" maxlength="20" autocomplete="off"></label>
+        <label><span class="field-label">Rest</span><select class="select" data-wfx="${i}" data-k="restSec">${restOpts(e.restSec)}</select></label>
+      </div>
+      <input class="text wf-notes" type="text" data-wfx="${i}" data-k="notes" value="${esc(e.notes)}" placeholder="Notes (optional), e.g. seat on 4" maxlength="120" autocomplete="off" aria-label="Notes for exercise ${i + 1}">
+    </div>`).join('');
+  if (!f.exercises.length) h += '<p class="muted small">No exercises. That\'s fine for a cardio-only day.</p>';
+  h += `<datalist id="ex-names">${knownExerciseNames().map((n) => `<option value="${esc(n)}">`).join('')}</datalist>`;
+  h += '<button class="btn full" data-action="wf-ex-add">+ Add exercise</button>';
+  h += '<h4 class="section-label">Cardio (optional)</h4>';
+  h += f.cardio.map((c, j) => `<div class="card wf-ex">
+      <div class="wf-ex-head">
+        <select class="select" data-wfc="${j}" data-k="type" aria-label="Cardio type">${CARDIO_TYPES.map((t) => `<option value="${t.id}" ${norm(c.type) === t.id ? 'selected' : ''}>${t.ico} ${t.label}</option>`).join('')}</select>
+        <input class="text center wf-min" type="text" inputmode="numeric" data-wfc="${j}" data-k="minutes" value="${esc(c.minutes)}" placeholder="min" maxlength="10" autocomplete="off" aria-label="Minutes">
+        <span class="unit">min</span>
+        <button class="icon-btn small danger" data-action="wf-c-del" data-j="${j}" aria-label="Remove cardio">✕</button>
+      </div>
+      <input class="text wf-notes" type="text" data-wfc="${j}" data-k="notes" value="${esc(c.notes)}" placeholder="Notes (optional), e.g. Zone 2, easy pace" maxlength="120" autocomplete="off" aria-label="Cardio notes">
+    </div>`).join('');
+  h += '<button class="btn full" data-action="wf-c-add">+ Add cardio</button>';
+  h += `<div class="row wf-actions">
+    ${f.id ? '<button class="btn danger" data-action="wf-delete">Delete</button>' : ''}
+    <button class="btn" data-action="wf-cancel">Cancel</button>
+    <button class="btn primary" data-action="wf-save">Save</button>
+  </div>`;
+  return h;
+}
+
+function saveWorkoutForm() {
+  const f = ui.wf;
+  const name = String(f.name || '').replace(/\s+/g, ' ').trim();
+  if (!name) { toast('Give the workout a name, like "Upper A"'); const n = $('#wf-name'); if (n) n.focus(); return; }
+  if (data.workouts.some((w) => w.id !== f.id && norm(w.name) === norm(name))) { toast('You already have a workout with that name'); return; }
+  const exercises = [];
+  for (const e of f.exercises) {
+    const n = String(e.name || '').replace(/\s+/g, ' ').trim();
+    if (!n) continue;
+    const sets = num(e.sets);
+    if (!Number.isInteger(sets) || sets < 1 || sets > 20) { toast(`${n}: sets should be a whole number from 1 to 20`); return; }
+    exercises.push({ name: n, sets, reps: String(e.reps || '').trim() || '8-12', restSec: Math.round(num(e.restSec)) || 90, notes: String(e.notes || '').trim() });
+  }
+  const cardio = f.cardio.map((c) => ({ type: c.type || 'bike', minutes: String(c.minutes || '').trim(), notes: String(c.notes || '').trim() }));
+  if (!exercises.length && !cardio.length) { toast('Add at least one exercise (or a cardio)'); return; }
+  const w = { id: f.id || uid(), name, exercises, cardio };
+  const i = data.workouts.findIndex((x) => x.id === w.id);
+  if (i === -1) data.workouts.push(w); else data.workouts[i] = w;
+  // Days you picked this workout for but haven't started yet get the new version too.
+  for (const [d, p] of Object.entries(data.dayPick)) {
+    if (p.wid === w.id && d >= todayKey() && !didWorkout(d) && !data.dayEdits[d]) pickWorkout(d, w.id);
+  }
+  save();
+  ui.wf = null;
+  render();
+  window.scrollTo(0, 0);
+  const inRoutine = Object.values(data.routine).includes(w.id);
+  toast(inRoutine ? `Saved ${name} ✓` : `Saved ${name} ✓ Now pick its days in your weekly routine.`, { ms: 3500 });
+}
+
+/* ---------- 5. Training ---------- */
 function setsFor(date, name) {
   const n = norm(name);
   return data.sets.filter((s) => s.date === date && norm(s.exercise) === n).sort((a, b) => a.ts - b.ts);
@@ -486,52 +468,84 @@ function draftFor(key, ex, done, last) {
 }
 
 function renderTrain() {
-  const plan = activePlan();
-  if (!plan) {
-    return `<div class="empty">
-      <div class="empty-ico">📋</div>
-      <h2>No plan yet</h2>
-      <p>Your coach writes a new plan every Sunday. Copy it from the chat, then paste it in <b>More → Import this week's plan</b>.</p>
-      <button class="btn primary big" data-action="tab" data-tab="more">Import a plan</button>
-    </div>`;
-  }
-  const plans = planList();
-  const idx = plans.findIndex((p) => p.week === plan.week);
-  const prev = plans[idx - 1];
-  const next = plans[idx + 1];
-  const day = activeDay(plan);
+  if (ui.trainView === 'lib') return renderLibrary();
   const t = todayKey();
-
+  const date = ui.trainDate || t;
+  const mon = mondayOf(date);
+  const thisMon = mondayOf(t);
+  const title = mon === thisMon ? 'This week' : mon === addDays(thisMon, 7) ? 'Next week' : mon === addDays(thisMon, -7) ? 'Last week' : `Week of ${shortDate(mon)}`;
   let h = `<section class="week-head">
-    <button class="icon-btn" data-action="plan-week" data-week="${prev ? prev.week : ''}" ${prev ? '' : 'disabled'} aria-label="Previous week">‹</button>
-    <div class="week-title"><h2>${esc(plan.title)}</h2><div class="muted small">Week of ${niceDate(plan.week)}</div></div>
-    <button class="icon-btn" data-action="plan-week" data-week="${next ? next.week : ''}" ${next ? '' : 'disabled'} aria-label="Next week">›</button>
+    <button class="icon-btn" data-action="train-week" data-by="-7" aria-label="Previous week">‹</button>
+    <div class="week-title"><h2>${title}</h2><div class="muted small">${shortDate(mon)} – ${shortDate(addDays(mon, 6))}</div></div>
+    <button class="icon-btn" data-action="train-week" data-by="7" aria-label="Next week">›</button>
   </section>`;
-  if (plan.rules.length) {
-    h += `<details class="rules" open><summary>Rules this week</summary><ul>${plan.rules.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></details>`;
-  }
-  h += `<div class="day-strip">${plan.days.map((d) => {
-    const dt = fromKey(d.date);
-    return `<button class="day-chip ${d.date === day.date ? 'active' : ''} ${d.date === t ? 'today' : ''}" data-action="train-day" data-date="${d.date}" aria-label="${esc(niceDate(d.date))}: ${esc(d.name)}">
-      <span>${DOW[dt.getDay()]}</span><b>${dt.getDate()}</b><i class="dot ${didWorkout(d.date) ? 'on' : ''}"></i></button>`;
+  h += `<div class="day-strip">${weekDates(mon).map((d) => {
+    const dt = fromKey(d);
+    const td = trainDay(d);
+    const dot = didWorkout(d) ? 'on' : td.type === 'lift' || td.type === 'cardio' ? 'plan' : '';
+    return `<button class="day-chip ${d === date ? 'active' : ''} ${d === t ? 'today' : ''}" data-action="train-day" data-date="${d}" aria-label="${esc(niceDate(d))}${td.name ? `: ${esc(td.name)}` : ''}">
+      <span>${DOW[dt.getDay()]}</span><b>${dt.getDate()}</b><i class="dot ${dot}"></i></button>`;
   }).join('')}</div>`;
-  h += renderDay(day);
+  h += renderDay(trainDay(date));
+  h += '<button class="btn full lib-btn" data-action="lib-open">🏋️ My workouts &amp; weekly routine</button>';
+  return h;
+}
+
+function renderDayPicker(day) {
+  const date = day.date;
+  const r = routineFor(date);
+  const cur = data.dayPick[date];
+  const isRest = cur && !cur.wid && cur.name === REST_NAME;
+  let h = `<div class="card picker" id="picker"><div class="muted small">What are you doing ${date === todayKey() ? 'today' : `on ${niceDate(date)}`}?</div><div class="opts">`;
+  h += data.workouts.map((w) => `<button class="opt two-line ${cur && cur.wid === w.id ? 'active' : ''}" data-action="day-use" data-date="${date}" data-wid="${esc(w.id)}"><b>${esc(w.name)}</b><span>${esc(workoutLine(w))}</span></button>`).join('');
+  h += `<button class="opt ${isRest ? 'active' : ''}" data-action="day-use" data-date="${date}" data-wid="rest">😴 Rest day</button>`;
+  h += '<button class="opt" data-action="day-use" data-date="' + date + '" data-wid="blank">✏️ Something else (start empty)</button>';
+  if (cur || data.dayEdits[date]) h += `<button class="opt" data-action="day-use" data-date="${date}" data-wid="routine">↺ Back to my routine${r ? `: ${esc(r.name)}` : ' (nothing set)'}</button>`;
+  h += '</div><button class="link-btn" data-action="lib-open">Edit my workouts &amp; routine</button></div>';
   return h;
 }
 
 function renderDay(day) {
-  const label = { lift: 'Lift', cardio: 'Cardio', rest: 'Rest' }[day.type] || cap(day.type);
+  const date = day.date;
+  const t = todayKey();
+  const label = { lift: 'Lift', cardio: 'Cardio', rest: 'Rest' }[day.type];
+  const title = day.name || (day.type === 'lift' || day.type === 'cardio' ? 'Workout' : day.source === 'pick' ? 'Empty day' : 'Nothing planned');
+  const open = ui.pickOpen === date;
   let h = `<section class="day-head">
-    <div><h3>${esc(day.name)}</h3><div class="muted small">${niceDate(day.date)}${day.date === todayKey() ? ' · Today' : ''}</div></div>
-    <span class="badge ${esc(day.type)}">${esc(label)}</span>
+    <div class="day-title"><h3>${esc(title)}</h3><div class="muted small">${niceDate(date)}${date === t ? ' · Today' : ''}${label ? ` · ${label}` : ''}</div></div>
+    <button class="btn change-btn ${open ? 'on' : ''}" data-action="day-pick" data-date="${date}" aria-expanded="${open}">${open ? 'Close' : 'Change'}</button>
   </section>`;
+  if (open) h += renderDayPicker(day);
   const exs = dayExercises(day);
-  const f = ui.exForm && ui.exForm.date === day.date ? ui.exForm : null;
+  const f = ui.exForm && ui.exForm.date === date ? ui.exForm : null;
   h += exs.map((ex, i) => (f && f.i === i ? renderExForm(f) : renderExercise(day, ex, i))).join('');
-  if (!exs.length && !day.cardio.length) h += '<div class="card muted">Rest day. Walk, stretch, recover.</div>';
+  if (!exs.length && !day.cardio.length && !open) {
+    const when = date === t ? 'today' : 'this day';
+    if (day.type === 'rest') h += '<div class="card muted">Rest day. Walk, stretch, recover.</div>';
+    else if (day.source === 'pick') h += '';
+    else if (!data.workouts.length) {
+      h += `<div class="card intro">
+        <b>Make it yours</b>
+        <ol class="small">
+          <li>Save your workouts (like “Upper A” or “Easy bike”).</li>
+          <li>Set your <b>weekly routine</b>: which workout on which day.</li>
+          <li>Come back here, tap an exercise, and log your sets.</li>
+        </ol>
+        <button class="btn primary full" data-action="wf-new">+ Create my first workout</button>
+        <div class="muted small" style="margin-top:10px">Or just add exercises to ${when} below.</div>
+      </div>`;
+    } else {
+      h += `<div class="card"><div class="muted small">Pick a workout for ${when}:</div>
+        <div class="pick-chips">${data.workouts.map((w) => `<button class="chip-btn" data-action="day-use" data-date="${date}" data-wid="${esc(w.id)}">${esc(w.name)}</button>`).join('')}</div>
+        <div class="muted small" style="margin-top:10px">Or add exercises one at a time below.</div></div>`;
+    }
+  }
   h += f && f.i === null ? renderExForm(f)
-    : `<button class="btn full add-ex" data-action="ex-add" data-date="${day.date}">+ Add exercise</button>`;
-  if (data.dayEdits[day.date]) h += `<button class="link-btn" data-action="ex-reset" data-date="${day.date}">↺ Undo my changes to this day</button>`;
+    : `<button class="btn full add-ex" data-action="ex-add" data-date="${date}">+ Add exercise</button>`;
+  const links = [];
+  if (data.dayEdits[date]) links.push(`<button class="link-btn" data-action="ex-reset" data-date="${date}">↺ Undo my changes to this day</button>`);
+  if (exs.length && (data.dayEdits[date] || !day.wid)) links.push(`<button class="link-btn" data-action="day-save-workout" data-date="${date}">💾 Save this day as a workout</button>`);
+  if (links.length) h += `<div class="link-row">${links.join('')}</div>`;
   h += renderCardioSection(day);
   return h;
 }
@@ -551,7 +565,7 @@ function renderExercise(day, ex, i) {
       <div class="ex-main">
         <div class="ex-name">${esc(ex.name)}</div>
         <div class="ex-meta">${ex.sets} × ${esc(ex.reps)} · rest ${fmtSec(ex.restSec)}</div>
-        ${ex.from ? `<div class="ex-tag">↔ instead of ${esc(ex.from)}</div>` : ex.added ? '<div class="ex-tag">+ added by you</div>' : ''}
+        ${ex.from ? `<div class="ex-tag">↔ instead of ${esc(ex.from)}</div>` : ex.added ? '<div class="ex-tag">+ added to this day</div>' : ''}
       </div>
       <div class="ex-count ${complete ? 'done' : ''}">${complete ? `✓ ${done.length}` : `${done.length}/${ex.sets}`}</div>
     </button>
@@ -597,16 +611,15 @@ function renderLogger(day, ex, i, key, done, last) {
 }
 
 function logSet(key, date, i) {
-  const plan = activePlan();
-  const day = plan && plan.days.find((d) => d.date === date);
-  const ex = day && dayExercises(day)[i];
+  const ex = dayExercises(trainDay(date))[i];
   if (!ex) return;
   const d = drafts[key] || {};
   const w = num(d.weight);
   const r = num(d.reps);
   if (w === null || w < 0) { toast('Enter the weight first (0 for bodyweight)'); return; }
   if (r === null || r < 0 || !Number.isInteger(r)) { toast('Enter how many reps you did'); return; }
-  data.sets.push({ id: uid(), date, week: plan.week, exercise: ex.name, weight: w, reps: r, rir: d.rir, ts: Date.now() });
+  freezeDay(date);
+  data.sets.push({ id: uid(), date, week: mondayOf(date), exercise: ex.name, weight: w, reps: r, rir: d.rir, ts: Date.now() });
   save();
   const n = setsFor(date, ex.name).length;
   toast(n >= ex.sets ? `✓ ${ex.name} done!` : `Set ${n} logged`);
@@ -614,21 +627,17 @@ function logSet(key, date, i) {
   render();
 }
 
-/* Your changes to a day's exercises (swap, add, remove). They're kept apart from the plan itself,
-   so they stay put even if the same week's plan gets imported again. */
+/* Your changes to one day's exercises (swap, add, remove). They're kept apart from the workout
+   itself, so changing a single day never changes the saved workout. */
 const REST_CHOICES = [45, 60, 90, 120, 150, 180];
 function exercisesOn(date, pd) {
   const e = data.dayEdits[date];
   return e ? e.exercises : pd ? pd.exercises : [];
 }
 const dayExercises = (day) => exercisesOn(day.date, day);
-// The day as the Train tab shows it.
-function trainDay(date) {
-  const p = activePlan();
-  return (p && p.days.find((d) => d.date === date)) || planDayFor(date);
-}
-// First change to a day: copy the plan's list so you can edit the copy.
+// First change to a day: copy its list so you can edit the copy.
 function editableDay(day) {
+  freezeDay(day.date);
   if (!data.dayEdits[day.date]) data.dayEdits[day.date] = { exercises: day.exercises.map((x) => ({ ...x })), removed: [] };
   return data.dayEdits[day.date];
 }
@@ -644,6 +653,7 @@ function clearDrafts(date) {
 function knownExerciseNames() {
   const names = new Map();
   for (const p of Object.values(data.plans)) for (const d of p.days) for (const e of d.exercises) names.set(norm(e.name), e.name);
+  for (const w of data.workouts) for (const e of w.exercises) names.set(norm(e.name), e.name);
   for (const e of Object.values(data.dayEdits)) for (const x of e.exercises) names.set(norm(x.name), x.name);
   for (const s of data.sets) names.set(norm(s.exercise), s.exercise);
   return [...names.values()].sort((a, b) => a.localeCompare(b));
@@ -653,7 +663,7 @@ function renderExForm(f) {
   const adding = f.i === null;
   return `<div class="card ex-form" id="ex-form">
     <h3>${adding ? 'Add an exercise' : 'Swap or change'}</h3>
-    ${!adding && f.orig ? `<div class="muted small">The plan says: ${esc(f.orig)}</div>` : ''}
+    ${!adding && f.orig ? `<div class="muted small">Originally: ${esc(f.orig)}</div>` : ''}
     <label class="field-label" for="exf-name">Exercise</label>
     <input class="text" id="exf-name" type="text" list="ex-names" data-exf="name" value="${esc(f.name)}" placeholder="e.g. Preacher curl" autocomplete="off" maxlength="60">
     <datalist id="ex-names">${knownExerciseNames().map((n) => `<option value="${esc(n)}">`).join('')}</datalist>
@@ -815,6 +825,7 @@ function saveCardio() {
   const m = num(f.minutes);
   const dist = num(f.distance);
   if (m === null || m <= 0) { toast('Enter how many minutes'); return; }
+  freezeDay(f.date);
   const entry = {
     id: uid(), date: f.date, type: f.type, minutes: m,
     distance: dist !== null && dist > 0 ? dist : null, unit: f.unit,
@@ -941,16 +952,19 @@ function setDaily(date, field, value) {
   if (!Object.keys(r).length) delete data.daily[date];
   save();
 }
-// Plan items the app handles itself (or that you turned off), so they don't show twice.
+// Old coach-plan items the app handles itself (or that you turned off), so they don't show twice.
 const isBuiltIn = (text) => /10,?000\s*steps|back pain|weigh|waist|protein|calorie/i.test(text);
 function planChecklist(date) {
-  const pd = planDayFor(date);
-  return pd ? pd.checklist.filter((x) => !isBuiltIn(x)) : [];
+  const b = dayBase(date);
+  return b.source === 'plan' ? b.checklist.filter((x) => !isBuiltIn(x)) : [];
 }
+// Your daily tasks that apply to a date (a task added today doesn't count against earlier days).
+const tasksOn = (date) => data.tasks.filter((x) => x.days.includes(fromKey(date).getDay()) && (!x.created || date >= x.created));
+// "Walk 10,000 steps" keeps using the same saved field as before, so your history carries over.
+const taskDone = (x, date) => (x.id === 'steps' ? !!dayRec(date).steps : !!(dayRec(date).tasks || {})[x.id]);
 function checklistItems(date) {
-  const r = dayRec(date);
-  const checks = r.checks || {};
-  return [!!r.steps, ...planChecklist(date).map((x) => !!checks[x]), ...extrasFor(date).map((x) => !!x.done)];
+  const checks = dayRec(date).checks || {};
+  return [...tasksOn(date).map((x) => taskDone(x, date)), ...planChecklist(date).map((x) => !!checks[x]), ...extrasFor(date).map((x) => !!x.done)];
 }
 function weekAvg(field, mon) {
   const vals = weekDates(mon).map((d) => dayRec(d)[field]).filter((v) => v != null && v !== 0);
@@ -969,6 +983,7 @@ function recentWeights(date, days = 60) {
 
 function summaryHtml(date) {
   const items = checklistItems(date);
+  if (!items.length) return '';
   const n = items.filter(Boolean).length;
   const all = n === items.length;
   return `<div class="ring-row">
@@ -1004,14 +1019,18 @@ function renderWeighIn(date) {
 }
 
 /* ---------- 8b. Today's schedule ----------
-   The coach's blocks come from the plan. Blocks you add are saved separately (data.myBlocks),
-   so re-importing the week only replaces the coach's blocks. Check-offs are saved per day. */
+   Blocks can repeat (data.rblocks, e.g. class every Mon/Wed/Fri) or be for one day only
+   (data.myBlocks). Days from old coach plans also show the coach's blocks. Check-offs are saved per day. */
 function blocksFor(date) {
-  const pd = planDayFor(date);
-  const coach = (pd && Array.isArray(pd.schedule) ? pd.schedule : []).filter((b) => isHM(b.start))
-    .map((b) => ({ ...b, key: `c|${b.start}|${b.label}`, mine: false }));
-  const mine = (data.myBlocks[date] || []).map((b) => ({ ...b, key: `m|${b.id}`, mine: true }));
-  return [...coach, ...mine].sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.mine - b.mine));
+  const b = dayBase(date);
+  const coach = (b.source === 'plan' ? b.schedule : []).filter((x) => isHM(x.start))
+    .map((x) => ({ ...x, key: `c|${x.start}|${x.label}`, kind: 'c' }));
+  const skip = dayRec(date).skip || {};
+  const dow = fromKey(date).getDay();
+  const reps = data.rblocks.filter((x) => x.days.includes(dow) && (!x.created || date >= x.created) && !skip[x.id])
+    .map((x) => ({ ...x, key: `r|${x.id}`, kind: 'r' }));
+  const once = (data.myBlocks[date] || []).map((x) => ({ ...x, key: `m|${x.id}`, kind: 'm' }));
+  return [...coach, ...reps, ...once].sort((x, y) => (x.start < y.start ? -1 : x.start > y.start ? 1 : 0));
 }
 const nowMin = () => { const d = new Date(); return d.getHours() * 60 + d.getMinutes(); };
 // Where a block is compared with the clock: 'now', 'past' or 'later'.
@@ -1058,32 +1077,40 @@ function blockRow(b, date, done) {
     <div class="blk-main">
       <span class="blk-time">${blockTime(b)}${st === 'now' ? ' <span class="now-tag">NOW</span>' : ''}</span>
       <b>${esc(b.label)}${b.locked ? ' <span title="Locked">🔒</span>' : ''}</b>
-      ${b.mine ? '<span class="mine-tag">mine</span>' : ''}
+      ${b.kind === 'r' ? `<span class="mine-tag">↻ ${esc(daysText(b))}</span>` : ''}
     </div>
-    ${b.mine ? `<button class="icon-btn small" data-action="block-edit" data-id="${esc(b.id)}" aria-label="Edit ${esc(b.label)}">✎</button>` : ''}
+    ${b.kind !== 'c' ? `<button class="icon-btn small" data-action="block-edit" data-id="${esc(b.id)}" data-kind="${b.kind}" aria-label="Edit ${esc(b.label)}">✎</button>` : ''}
   </div>`;
 }
 
 function renderBlockForm(f) {
+  const presets = [['once', 'Just this day', !f.rep], ['all', 'Every day', f.rep && f.days.length === 7], ['week', 'Weekdays', f.rep && f.days.slice().sort().join('') === '12345']];
   return `<div class="sub-form" id="block-form">
-    <h3>${f.id ? 'Edit your block' : 'Add a block'}</h3>
+    <h3>${f.id ? 'Edit block' : 'Add a block'}</h3>
     <label class="field-label" for="bf-label">What</label>
-    <input class="text" id="bf-label" type="text" data-bf="label" value="${esc(f.label)}" placeholder="e.g. DoorDash, Call mom" maxlength="60" autocomplete="off">
+    <input class="text" id="bf-label" type="text" data-bf="label" value="${esc(f.label)}" placeholder="e.g. Class, DoorDash, Gym" maxlength="60" autocomplete="off">
     <div class="two">
       <div><label class="field-label" for="bf-start">Start</label><input class="text" id="bf-start" type="time" data-bf="start" value="${esc(f.start)}"></div>
       <div><label class="field-label" for="bf-end">End (optional)</label><input class="text" id="bf-end" type="time" data-bf="end" value="${esc(f.end)}"></div>
     </div>
+    <span class="field-label">Repeats</span>
+    <div class="opts3">${presets.map(([v, label, on]) => `<button class="opt ${on ? 'active' : ''}" data-action="bf-rep" data-p="${v}">${label}</button>`).join('')}</div>
+    ${f.rep ? `<div class="dow-row">${[1, 2, 3, 4, 5, 6, 0].map((n) => `<button class="rir ${f.days.includes(n) ? 'active' : ''}" data-action="bf-day" data-n="${n}" aria-label="${DOW[n]}">${DOW[n].slice(0, 2)}</button>`).join('')}</div>` : ''}
     <span class="field-label">Can it move?</span>
     <div class="opts3 two-col">
       <button class="opt ${f.locked ? 'active' : ''}" data-action="bf-locked" data-v="1">🔒 Locked</button>
       <button class="opt ${!f.locked ? 'active' : ''}" data-action="bf-locked" data-v="0">Flexible</button>
     </div>
     <div class="muted small" style="margin-top:6px">Locked = class, work, things you can't move.</div>
+    ${f.kind === 'r' ? '<div class="muted small" style="margin-top:6px">Changes apply to every day it repeats.</div>' : ''}
     <div class="row">
-      ${f.id ? '<button class="btn danger" data-action="bf-delete">Delete</button>' : ''}
       <button class="btn" data-action="bf-cancel">Cancel</button>
       <button class="btn primary" data-action="bf-save">Save</button>
     </div>
+    ${f.id ? `<div class="row">
+      ${f.kind === 'r' ? '<button class="btn" data-action="bf-skip">Skip just this day</button>' : ''}
+      <button class="btn danger" data-action="bf-delete">${f.kind === 'r' ? 'Delete (every day)' : 'Delete'}</button>
+    </div>` : ''}
   </div>`;
 }
 
@@ -1094,8 +1121,8 @@ function renderSchedule(date) {
   const f = ui.blockForm && ui.blockForm.date === date ? ui.blockForm : null;
   let h = `<div class="card sched" id="sched">
     <div class="row-between"><b>🗓 Schedule</b><span class="muted small">${bs.length ? `${nDone} of ${bs.length} done` : ''}</span></div>`;
-  if (!bs.length && !f) h += `<p class="muted small">Nothing scheduled${planDayFor(date) ? '' : ' (no plan covers this day)'}. Add your own blocks below.</p>`;
-  h += bs.map((b) => (f && f.id && b.mine && b.id === f.id ? renderBlockForm(f) : blockRow(b, date, done))).join('');
+  if (!bs.length && !f) h += '<p class="muted small">Nothing scheduled. Add blocks for class, work, the gym… They can repeat on the days you pick.</p>';
+  h += bs.map((b) => (f && f.id && b.kind === f.kind && b.id === f.id ? renderBlockForm(f) : blockRow(b, date, done))).join('');
   h += f && !f.id ? renderBlockForm(f) : '<button class="btn full" data-action="block-new">+ Add a block</button>';
   return `${h}</div>`;
 }
@@ -1106,16 +1133,37 @@ function saveBlockForm() {
   if (!label) { toast('Give the block a name'); return; }
   if (!isHM(f.start)) { toast('Pick a start time'); return; }
   if (f.end && !isHM(f.end)) { toast('That end time doesn\'t look right'); return; }
-  const list = data.myBlocks[f.date] || (data.myBlocks[f.date] = []);
+  if (f.rep && !f.days.length) { toast('Pick at least one day'); return; }
   const fields = { start: f.start, end: f.end || '', label, locked: !!f.locked };
-  if (f.id) {
-    const b = list.find((x) => x.id === f.id);
-    if (b) Object.assign(b, fields);
-  } else list.push({ id: uid(), ...fields });
+  const kind = f.rep ? 'r' : 'm';
+  const t = todayKey();
+  if (f.id && f.kind === kind) {
+    const b = kind === 'r' ? data.rblocks.find((x) => x.id === f.id) : (data.myBlocks[f.date] || []).find((x) => x.id === f.id);
+    if (b) Object.assign(b, fields, kind === 'r' ? { days: f.days.slice().sort() } : {});
+  } else {
+    if (f.id) removeBlock(f.kind, f.id, f.date); // it switched between "just this day" and repeating
+    if (kind === 'r') data.rblocks.push({ id: uid(), ...fields, days: f.days.slice().sort(), created: f.date < t ? f.date : t });
+    else (data.myBlocks[f.date] || (data.myBlocks[f.date] = [])).push({ id: uid(), ...fields });
+  }
   save();
   ui.blockForm = null;
   render();
-  toast('Block saved ✓');
+  toast(kind === 'r' ? `Saved ✓ Repeats ${daysText(f)}` : 'Block saved ✓');
+}
+// Takes a block out and returns a function that puts it back (for Undo).
+function removeBlock(kind, id, date) {
+  if (kind === 'r') {
+    const i = data.rblocks.findIndex((x) => x.id === id);
+    if (i === -1) return null;
+    const [b] = data.rblocks.splice(i, 1);
+    return () => data.rblocks.splice(i, 0, b);
+  }
+  const list = data.myBlocks[date] || [];
+  const i = list.findIndex((x) => x.id === id);
+  if (i === -1) return null;
+  const [b] = list.splice(i, 1);
+  if (!list.length) delete data.myBlocks[date];
+  return () => (data.myBlocks[date] || (data.myBlocks[date] = [])).splice(i, 0, b);
 }
 
 /* ---------- 8d. The Today tab ---------- */
@@ -1137,9 +1185,13 @@ function renderChecklist() {
   h += renderNowNext(date);
   h += renderSchedule(date);
 
-  h += `<h4 class="section-label">Checklist</h4>
-  <div class="card" id="check-summary">${summaryHtml(date)}</div>`;
-  h += checkRow(!!r.steps, 'data-action="toggle-daily" data-field="steps"', 'Walk 10,000 steps');
+  h += `<div class="label-row"><h4 class="section-label">Checklist</h4>
+    <button class="link-btn tight" data-action="tasks-edit">${ui.taskEdit ? 'Done' : '✎ Edit tasks'}</button></div>`;
+  if (ui.taskEdit) return h + renderTaskEditor();
+  const items = checklistItems(date);
+  if (items.length) h += `<div class="card" id="check-summary">${summaryHtml(date)}</div>`;
+  else h += '<p class="muted small">Nothing on your checklist yet. Tap <b>✎ Edit tasks</b> to add things you want to do every day (or on certain days), or add something just for this day below.</p>';
+  h += tasksOn(date).map((x) => checkRow(taskDone(x, date), `data-action="task-toggle" data-id="${esc(x.id)}"`, esc(x.text))).join('');
   h += planChecklist(date).map((x) => checkRow(!!checks[x], `data-action="toggle-check" data-text="${esc(x)}"`, esc(x))).join('');
   h += extrasFor(date).map((x) => checkRow(!!x.done, `data-action="extra-toggle" data-id="${esc(x.id)}"`, `${esc(x.text)} <span class="mine-tag">just today</span>`,
     `<button class="icon-btn small" data-action="extra-del" data-id="${esc(x.id)}" aria-label="Remove ${esc(x.text)}">✕</button>`)).join('');
@@ -1150,6 +1202,49 @@ function renderChecklist() {
 
   if (date <= t) h += renderWeighIn(date);
   return h;
+}
+
+// Editing your daily tasks (Today tab → ✎ Edit tasks).
+function renderTaskEditor() {
+  const f = ui.taskForm;
+  let h = `<div class="card tasks-edit"><b>My daily tasks</b>
+    <p class="muted small">They show up on your checklist on the days you pick. Tap one to change it.</p>`;
+  h += data.tasks.map((x, i) => (f && f.id === x.id ? renderTaskForm(f) : `<div class="task-row">
+      <button class="time-txt" data-action="task-edit" data-id="${esc(x.id)}"><b>${esc(x.text)} <span class="edit-ico">✎</span></b><span class="muted small">${esc(cap(daysText(x)))}</span></button>
+      <button class="icon-btn small" data-action="task-up" data-i="${i}" ${i ? '' : 'disabled'} aria-label="Move ${esc(x.text)} up">↑</button>
+    </div>`)).join('');
+  if (!data.tasks.length && !(f && !f.id)) h += '<p class="muted small">No daily tasks yet.</p>';
+  h += f && !f.id ? renderTaskForm(f) : '<button class="btn full" data-action="task-new">+ Add a daily task</button>';
+  return `${h}<button class="btn primary full" data-action="tasks-edit">Done</button></div>`;
+}
+function renderTaskForm(f) {
+  const presets = [['all', 'Every day', f.days.length === 7], ['week', 'Weekdays', f.days.slice().sort().join('') === '12345'], ['end', 'Weekends', f.days.slice().sort().join('') === '06']];
+  return `<div class="sub-form" id="task-form">
+    <label class="field-label" for="tk-text">Task</label>
+    <input class="text" id="tk-text" type="text" data-tk="text" value="${esc(f.text)}" placeholder="e.g. Stretch 10 min, Read 20 pages" maxlength="80" autocomplete="off">
+    <span class="field-label">Which days</span>
+    <div class="opts3">${presets.map(([v, label, on]) => `<button class="opt ${on ? 'active' : ''}" data-action="tk-preset" data-p="${v}">${label}</button>`).join('')}</div>
+    <div class="dow-row">${[1, 2, 3, 4, 5, 6, 0].map((n) => `<button class="rir ${f.days.includes(n) ? 'active' : ''}" data-action="tk-day" data-n="${n}" aria-label="${DOW[n]}">${DOW[n].slice(0, 2)}</button>`).join('')}</div>
+    <div class="row">
+      ${f.id ? '<button class="btn danger" data-action="tk-delete">Delete</button>' : ''}
+      <button class="btn" data-action="tk-cancel">Cancel</button>
+      <button class="btn primary" data-action="tk-save">Save</button>
+    </div>
+  </div>`;
+}
+function saveTaskForm() {
+  const f = ui.taskForm;
+  const text = String(f.text || '').replace(/\s+/g, ' ').trim();
+  if (!text) { toast('Type the task, like "Stretch 10 min"'); const n = $('#tk-text'); if (n) n.focus(); return; }
+  if (!f.days.length) { toast('Pick at least one day'); return; }
+  if (f.id) {
+    const x = data.tasks.find((y) => y.id === f.id);
+    if (x) Object.assign(x, { text, days: f.days.slice().sort() });
+  } else data.tasks.push({ id: uid(), text, days: f.days.slice().sort(), created: todayKey() });
+  save();
+  ui.taskForm = null;
+  render();
+  toast('Saved ✓');
 }
 
 /* ---------- 9. Goals & to-do list ---------- */
@@ -1617,7 +1712,11 @@ function weekSummary(mon) {
     L.push(line);
     L.push(`  ${wts.map(([d, w]) => `${dayName(d)} ${fmtNum(w)}`).join(', ')}`);
   } else L.push('Body weight: no weigh-ins this week (weigh-ins are optional)');
-  L.push(`10,000 steps: ${pastDates.filter((d) => dayRec(d).steps).length}/${pastDates.length} days`);
+  const tks = data.tasks.map((x) => {
+    const ds = pastDates.filter((d) => tasksOn(d).includes(x));
+    return ds.length ? `${x.text} ${ds.filter((d) => taskDone(x, d)).length}/${ds.length}` : '';
+  }).filter(Boolean);
+  if (tks.length) L.push(`Daily tasks (days done): ${tks.join(', ')}`);
   const weekCardio = data.cardio.filter((c) => dates.includes(c.date));
   L.push(`Training: ${plural(dates.filter((d) => data.sets.some((s) => s.date === d)).length, 'lifting day')}, ${plural(weekCardio.length, 'cardio session')} (${fmtNum(sum(weekCardio.map((c) => c.minutes)))} min)`);
 
@@ -1625,21 +1724,21 @@ function weekSummary(mon) {
   L.push('');
   L.push('DAY BY DAY');
   for (const d of dates) {
-    const pd = (plan && plan.days.find((x) => x.date === d)) || planDayFor(d);
+    const pd = trainDay(d);
     const future = d > t;
     L.push('');
-    L.push(`${niceDate(d)}${pd ? ` - ${pd.name} (${pd.type})` : ''}`);
+    L.push(`${niceDate(d)}${pd.name ? ` - ${pd.name}` : ''}${pd.type !== 'none' ? ` (${pd.type})` : ''}`);
     const lines = [];
     const planned = exercisesOn(d, pd);
     const plannedNames = new Set(planned.map((e) => norm(e.name)));
     for (const ex of planned) {
       const sets = setsFor(d, ex.name);
-      const label = `${ex.name} (${ex.added ? 'added by me, ' : 'plan '}${ex.sets}×${ex.reps}${ex.from ? `, swapped in for ${ex.from}` : ''})`;
+      const label = `${ex.name} (${ex.added ? 'added that day, ' : ''}${ex.sets}×${ex.reps}${ex.from ? `, swapped in for ${ex.from}` : ''})`;
       if (sets.length) lines.push(`  ${label}: ${sets.map(fmtSetCoach).join(', ')}${hitTop(sets, ex) ? ' - top of range on all sets' : ''}`);
       else if (!future) lines.push(`  ${label}: not done`);
     }
     const ed = data.dayEdits[d];
-    if (ed && ed.removed.length) lines.push(`  Removed from the plan: ${ed.removed.join(', ')}`);
+    if (ed && ed.removed.length) lines.push(`  Skipped that day: ${ed.removed.join(', ')}`);
     const extra = new Map();
     data.sets.filter((s) => s.date === d && !plannedNames.has(norm(s.exercise))).sort((a, b) => a.ts - b.ts).forEach((s) => {
       if (!extra.has(s.exercise)) extra.set(s.exercise, []);
@@ -1648,7 +1747,7 @@ function weekSummary(mon) {
     for (const [name, sets] of extra) lines.push(`  ${name}: ${sets.map(fmtSetCoach).join(', ')}`);
     const cs = cardioFor(d);
     cs.forEach((c) => lines.push(`  Cardio: ${cardioLine(c)}${c.notes ? `. Notes: ${c.notes}` : ''}`));
-    if (pd && !future) {
+    if (!future) {
       const used = {};
       pd.cardio.forEach((c) => {
         const k = norm(c.type);
@@ -1659,14 +1758,14 @@ function weekSummary(mon) {
     const r = dayRec(d);
     const bits = [];
     if (r.weight != null) bits.push(`weight ${fmtNum(r.weight)}`);
-    if (r.steps) bits.push('10k steps ✓');
-    if (pd && !future) pd.checklist.filter((x) => !isBuiltIn(x)).forEach((x) => bits.push(`${x} ${r.checks && r.checks[x] ? '✓' : '✗'}`));
+    if (!future) tasksOn(d).forEach((x) => bits.push(`${x.text} ${taskDone(x, d) ? '✓' : '✗'}`));
+    if (!future) planChecklist(d).forEach((x) => bits.push(`${x} ${r.checks && r.checks[x] ? '✓' : '✗'}`));
     extrasFor(d).forEach((x) => bits.push(`${x.text} (just that day) ${x.done ? '✓' : '✗'}`));
     if (bits.length) lines.push(`  Daily: ${bits.join(', ')}`);
     const bs = blocksFor(d);
     if (bs.length && !future) {
       const done = r.blocks || {};
-      lines.push(`  Schedule (${bs.filter((b) => done[b.key]).length}/${bs.length} checked off): ${bs.map((b) => `${done[b.key] ? '✓' : '✗'} ${blockTime(b)} ${b.label}${b.locked ? ' [locked]' : ''}${b.mine ? ' (mine)' : ''}`).join('; ')}`);
+      lines.push(`  Schedule (${bs.filter((b) => done[b.key]).length}/${bs.length} checked off): ${bs.map((b) => `${done[b.key] ? '✓' : '✗'} ${blockTime(b)} ${b.label}${b.locked ? ' [locked]' : ''}`).join('; ')}`);
     }
     if (!lines.length) lines.push(future ? '  (not yet)' : '  (nothing logged)');
     L.push(...lines);
@@ -1891,7 +1990,7 @@ function backupBlob() {
   return new Blob([JSON.stringify({ ...data, exportedAt: new Date().toISOString(), appVersion: APP_VERSION })], { type: 'application/json' });
 }
 const backupName = () => `tracker-backup-${todayKey()}.json`;
-const countsText = (d) => `${d.sets.length} sets · ${d.cardio.length} cardio · ${Object.keys(d.plans).length} plans · ${d.goals.length} goals · ${d.times.length} times · ${d.todos.length} to-dos · ${Object.keys(d.daily).length} checklist days`;
+const countsText = (d) => `${d.workouts.length} workouts · ${d.sets.length} sets · ${d.cardio.length} cardio · ${d.tasks.length} daily tasks · ${d.goals.length} goals · ${d.times.length} times · ${d.todos.length} to-dos · ${Object.keys(d.daily).length} checklist days`;
 
 function saveBackupFile() {
   const url = URL.createObjectURL(backupBlob());
@@ -1927,8 +2026,11 @@ async function restoreFromFile(file) {
   data = n;
   save();
   Object.keys(drafts).forEach((k) => delete drafts[k]);
-  ui.planWeek = null;
   ui.trainDate = null;
+  ui.trainView = null;
+  ui.wf = null;
+  ui.pickOpen = null;
+  ui.taskForm = null;
   ui.cardioForm = null;
   ui.goalForm = null;
   ui.exForm = null;
@@ -1942,34 +2044,20 @@ async function restoreFromFile(file) {
 function renderMore() {
   const plans = planList().slice().reverse();
   const b = backupStatus();
-  let h = `<h2>Import this week's plan</h2>
-  <p class="muted small">Copy the plan your coach gives you in chat, then tap <b>Paste &amp; import</b>. Or paste it into the box yourself and tap <b>Import</b>.</p>
-  <textarea id="plan-text" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" placeholder='{ "week": "2026-11-16", "title": "...", "days": [ ... ] }'>${esc(ui.planDraft)}</textarea>
-  <div class="row">
-    <button class="btn primary" data-action="paste-plan">📋 Paste &amp; import</button>
-    <button class="btn" data-action="import-plan">Import</button>
+  let h = `<h2>More</h2>
+  <div class="card plan-row">
+    <div><b>🏋️ My workouts</b><div class="muted small">${plural(data.workouts.length, 'saved workout')} · weekly routine</div></div>
+    <button class="btn" data-action="lib-open">Open</button>
   </div>`;
-
-  if (importResult) {
-    if (importResult.ok) {
-      h += `<div class="result ok" id="import-result"><b>✓ ${esc(importResult.msg)}</b>
-        ${importResult.warnings.length ? `<ul class="warns">${importResult.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
-        <button class="btn primary full" data-action="tab" data-tab="train">Go to Train →</button></div>`;
-    } else {
-      const errs = importResult.errors;
-      h += `<div class="result bad" id="import-result"><b>Couldn't import that plan</b>
-        <ul>${errs.slice(0, 8).map((e) => `<li>${esc(e)}</li>`).join('')}${errs.length > 8 ? `<li>…and ${errs.length - 8} more</li>` : ''}</ul>
-        <p class="small">Tip: you can paste these messages to your coach and ask for the plan again in the app's JSON format.</p></div>`;
-    }
+  if (plans.length) {
+    h += `<div class="section"><h3 class="section-title">Old coach plans</h3>
+      <p class="muted small">The app doesn't import plans anymore. These still show on the past days they covered. Deleting one never deletes your logged sets.</p>`;
+    h += plans.map((p) => `<div class="card plan-row">
+        <div><b>${esc(p.title)}</b><div class="muted small">Week of ${niceDate(p.week)} · ${p.days.length} days</div></div>
+        <button class="icon-btn small danger" data-action="del-plan" data-week="${p.week}" aria-label="Delete plan">🗑</button>
+      </div>`).join('');
+    h += '</div>';
   }
-  h += '<button class="link-btn" data-action="example-plan">Or load an example week to try the app</button>';
-
-  h += '<div class="section"><h3 class="section-title">Saved plans</h3>';
-  h += plans.length ? plans.map((p) => `<div class="card plan-row">
-      <div><b>${esc(p.title)}</b><div class="muted small">Week of ${niceDate(p.week)} · ${p.days.length} days</div></div>
-      <button class="icon-btn small danger" data-action="del-plan" data-week="${p.week}" aria-label="Delete plan">🗑</button>
-    </div>`).join('') : '<p class="muted small">None yet.</p>';
-  h += '</div>';
 
   h += renderLook();
 
@@ -2020,16 +2108,137 @@ const today = () => ui.checkDate || todayKey();
 // Every tappable thing has data-action="..."; this table says what each one does.
 const actions = {
   tab(el) {
-    ui.tab = el.dataset.tab === 'todo' ? 'goals' : el.dataset.tab;
-    importResult = null;
+    const to = el.dataset.tab === 'todo' ? 'goals' : el.dataset.tab;
+    if (to === 'train' && ui.tab === 'train' && !ui.wf) ui.trainView = null; // tap Train again = back to the week
+    ui.tab = to;
     lockPrivate(); // switching tabs locks the private list
     saveUi();
     render();
     window.scrollTo(0, 0);
   },
   // Training
-  'plan-week'(el) { ui.planWeek = el.dataset.week || null; ui.trainDate = null; ui.openEx = null; ui.cardioForm = null; ui.exForm = null; render(); },
-  'train-day'(el) { ui.trainDate = el.dataset.date; ui.openEx = null; ui.cardioForm = null; ui.exForm = null; render(); },
+  'train-week'(el) {
+    const d = addDays(ui.trainDate || todayKey(), Number(el.dataset.by));
+    ui.trainDate = d === todayKey() ? null : d;
+    ui.openEx = null; ui.cardioForm = null; ui.exForm = null; ui.pickOpen = null;
+    render();
+  },
+  'train-day'(el) {
+    ui.trainDate = el.dataset.date === todayKey() ? null : el.dataset.date;
+    ui.openEx = null; ui.cardioForm = null; ui.exForm = null; ui.pickOpen = null;
+    render();
+  },
+  'day-pick'(el) {
+    ui.pickOpen = ui.pickOpen === el.dataset.date ? null : el.dataset.date;
+    ui.exForm = null;
+    render();
+  },
+  'day-use'(el) {
+    const date = el.dataset.date;
+    const wid = el.dataset.wid;
+    if (data.sets.some((s) => s.date === date) && !confirm('You already logged sets on this day. Switch anyway?\n\nYour logged sets stay saved.')) return;
+    const snapP = data.dayPick[date] ? JSON.parse(JSON.stringify(data.dayPick[date])) : null;
+    const snapE = snapshotEdits(date);
+    let msg;
+    if (wid === 'routine') {
+      delete data.dayPick[date];
+      const r = routineFor(date);
+      msg = r ? `Back to ${r.name}` : 'Back to your routine';
+    } else if (wid === 'rest') {
+      data.dayPick[date] = { wid: null, name: REST_NAME, exercises: [], cardio: [] };
+      msg = 'Rest day 😴';
+    } else if (wid === 'blank') {
+      data.dayPick[date] = { wid: null, name: '', exercises: [], cardio: [] };
+      msg = 'Empty day. Add exercises below.';
+    } else {
+      if (!pickWorkout(date, wid)) return;
+      msg = `${workoutById(wid).name} ✓`;
+    }
+    delete data.dayEdits[date];
+    save();
+    clearDrafts(date);
+    ui.pickOpen = null; ui.exForm = null; ui.cardioForm = null;
+    render();
+    toast(msg, { undo: () => { if (snapP) data.dayPick[date] = snapP; else delete data.dayPick[date]; restoreEdits(date, snapE); clearDrafts(date); save(); render(); } });
+  },
+  'day-save-workout'(el) {
+    const day = trainDay(el.dataset.date);
+    const taken = (n) => data.workouts.some((w) => norm(w.name) === norm(n));
+    let name = day.name && day.name !== REST_NAME ? day.name : 'My workout';
+    if (taken(name)) { let k = 2; while (taken(`${name} ${k}`)) k++; name = `${name} ${k}`; }
+    ui.wf = {
+      id: null, name,
+      exercises: dayExercises(day).map((e) => ({ name: e.name, sets: String(e.sets), reps: e.reps, restSec: e.restSec, notes: e.notes || '' })),
+      cardio: day.cardio.map((c) => ({ type: CARDIO_TYPES.some((x) => x.id === norm(c.type)) ? norm(c.type) : 'other', minutes: String(c.minutes || ''), notes: c.notes || '' })),
+    };
+    ui.trainView = 'lib';
+    render();
+    window.scrollTo(0, 0);
+    toast('Check the name and details, then tap Save', { ms: 3000 });
+  },
+
+  // My workouts & weekly routine
+  'lib-open'() { ui.tab = 'train'; ui.trainView = 'lib'; ui.pickOpen = null; saveUi(); render(); window.scrollTo(0, 0); },
+  'lib-close'() { ui.trainView = null; ui.wf = null; render(); window.scrollTo(0, 0); },
+  'wf-new'() {
+    ui.tab = 'train';
+    ui.trainView = 'lib';
+    ui.wf = { id: null, name: '', exercises: [blankEx()], cardio: [] };
+    saveUi();
+    render();
+    window.scrollTo(0, 0);
+    const n = $('#wf-name');
+    if (n) n.focus();
+  },
+  'wf-edit'(el) {
+    const w = workoutById(el.dataset.id);
+    if (!w) return;
+    ui.wf = { id: w.id, name: w.name, exercises: w.exercises.map((e) => ({ ...e, sets: String(e.sets) })), cardio: copyList(w.cardio) };
+    render();
+    window.scrollTo(0, 0);
+  },
+  'wf-ex-add'() {
+    ui.wf.exercises.push(blankEx());
+    render();
+    const inputs = document.querySelectorAll('[data-wfx][data-k="name"]');
+    if (inputs.length) { inputs[inputs.length - 1].scrollIntoView({ block: 'center', behavior: 'smooth' }); inputs[inputs.length - 1].focus(); }
+  },
+  'wf-ex-del'(el) { ui.wf.exercises.splice(Number(el.dataset.i), 1); render(); },
+  'wf-up'(el) {
+    const i = Number(el.dataset.i);
+    const l = ui.wf.exercises;
+    if (i > 0) [l[i - 1], l[i]] = [l[i], l[i - 1]];
+    render();
+  },
+  'wf-c-add'() { ui.wf.cardio.push({ type: 'bike', minutes: '30', notes: '' }); render(); },
+  'wf-c-del'(el) { ui.wf.cardio.splice(Number(el.dataset.j), 1); render(); },
+  'wf-cancel'() { ui.wf = null; render(); window.scrollTo(0, 0); },
+  'wf-save'() { saveWorkoutForm(); },
+  'wf-delete'() {
+    const i = data.workouts.findIndex((x) => x.id === ui.wf.id);
+    if (i === -1) return;
+    const w = data.workouts[i];
+    if (!confirm(`Delete the workout “${w.name}”?\n\nDays you already did keep their exercises and sets.`)) return;
+    const days = Object.keys(data.routine).filter((k) => data.routine[k] === w.id);
+    data.workouts.splice(i, 1);
+    days.forEach((k) => delete data.routine[k]);
+    ui.wf = null;
+    save();
+    render();
+    window.scrollTo(0, 0);
+    toast(`Deleted ${w.name}`, { undo: () => { data.workouts.splice(i, 0, w); days.forEach((k) => { data.routine[k] = w.id; }); save(); render(); } });
+  },
+  'wf-copy-plans'() {
+    const list = planWorkoutsToCopy();
+    if (!list.length) return;
+    data.workouts.push(...list);
+    save();
+    render();
+    const ids = new Set(list.map((w) => w.id));
+    toast(`Copied ${plural(list.length, 'workout')}. Edit or delete any you don't want.`, {
+      ms: 5000, undo: () => { data.workouts = data.workouts.filter((w) => !ids.has(w.id)); save(); render(); },
+    });
+  },
   'ex-edit'(el) {
     const day = trainDay(el.dataset.date);
     const i = Number(el.dataset.i);
@@ -2153,7 +2362,7 @@ const actions = {
   'block-new'() {
     const n = new Date();
     const start = `${pad(Math.min(23, n.getHours() + 1))}:00`;
-    ui.blockForm = { date: today(), id: null, label: '', start, end: '', locked: false };
+    ui.blockForm = { date: today(), id: null, kind: null, label: '', start, end: '', locked: false, rep: false, days: ALL_DAYS.slice() };
     render();
     const f = $('#block-form');
     if (f) f.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -2161,9 +2370,10 @@ const actions = {
     if (i) i.focus();
   },
   'block-edit'(el) {
-    const b = (data.myBlocks[today()] || []).find((x) => x.id === el.dataset.id);
+    const kind = el.dataset.kind;
+    const b = kind === 'r' ? data.rblocks.find((x) => x.id === el.dataset.id) : (data.myBlocks[today()] || []).find((x) => x.id === el.dataset.id);
     if (!b) return;
-    ui.blockForm = { date: today(), id: b.id, label: b.label, start: b.start, end: b.end, locked: b.locked };
+    ui.blockForm = { date: today(), id: b.id, kind, label: b.label, start: b.start, end: b.end, locked: b.locked, rep: kind === 'r', days: kind === 'r' ? b.days.slice() : ALL_DAYS.slice() };
     render();
     const f = $('#block-form');
     if (f) f.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -2171,19 +2381,94 @@ const actions = {
   'bf-locked'(el) { ui.blockForm.locked = el.dataset.v === '1'; render(); },
   'bf-cancel'() { ui.blockForm = null; render(); },
   'bf-save'() { saveBlockForm(); },
+  'bf-rep'(el) {
+    const f = ui.blockForm;
+    const p = el.dataset.p;
+    f.rep = p !== 'once';
+    if (p === 'all') f.days = ALL_DAYS.slice();
+    if (p === 'week') f.days = [1, 2, 3, 4, 5];
+    render();
+  },
+  'bf-day'(el) {
+    const f = ui.blockForm;
+    const n = Number(el.dataset.n);
+    f.days = f.days.includes(n) ? f.days.filter((d) => d !== n) : [...f.days, n];
+    render();
+  },
+  'bf-skip'() {
+    const f = ui.blockForm;
+    setDaily(f.date, 'skip', { ...(dayRec(f.date).skip || {}), [f.id]: true });
+    ui.blockForm = null;
+    render();
+    toast(`Skipped ${f.label} for this day`, {
+      undo: () => { const sk = { ...(dayRec(f.date).skip || {}) }; delete sk[f.id]; setDaily(f.date, 'skip', Object.keys(sk).length ? sk : null); render(); },
+    });
+  },
   'bf-delete'() {
     const f = ui.blockForm;
-    const list = data.myBlocks[f.date] || [];
-    const i = list.findIndex((x) => x.id === f.id);
-    if (i === -1) return;
-    const [removed] = list.splice(i, 1);
-    if (!list.length) delete data.myBlocks[f.date];
+    const put = removeBlock(f.kind, f.id, f.date);
+    if (!put) return;
     ui.blockForm = null;
     save();
     render();
-    toast(`Deleted ${removed.label}`, {
-      undo: () => { (data.myBlocks[f.date] || (data.myBlocks[f.date] = [])).splice(i, 0, removed); save(); render(); },
-    });
+    toast(f.kind === 'r' ? `Deleted ${f.label} from every day` : `Deleted ${f.label}`, { undo: () => { put(); save(); render(); } });
+  },
+
+  // Your daily tasks
+  'tasks-edit'() { ui.taskEdit = !ui.taskEdit; ui.taskForm = null; render(); },
+  'task-toggle'(el) {
+    const date = today();
+    const id = el.dataset.id;
+    if (id === 'steps') setDaily(date, 'steps', !dayRec(date).steps);
+    else {
+      const m = { ...(dayRec(date).tasks || {}) };
+      if (m[id]) delete m[id]; else m[id] = true;
+      setDaily(date, 'tasks', Object.keys(m).length ? m : null);
+    }
+    render();
+  },
+  'task-new'() {
+    ui.taskForm = { id: null, text: '', days: ALL_DAYS.slice() };
+    render();
+    const n = $('#tk-text');
+    if (n) n.focus();
+  },
+  'task-edit'(el) {
+    const x = data.tasks.find((y) => y.id === el.dataset.id);
+    if (!x) return;
+    ui.taskForm = { id: x.id, text: x.text, days: x.days.slice() };
+    render();
+    const n = $('#tk-text');
+    if (n) n.focus();
+  },
+  'task-up'(el) {
+    const i = Number(el.dataset.i);
+    const l = data.tasks;
+    if (i > 0) [l[i - 1], l[i]] = [l[i], l[i - 1]];
+    save();
+    render();
+  },
+  'tk-preset'(el) {
+    const p = el.dataset.p;
+    ui.taskForm.days = p === 'week' ? [1, 2, 3, 4, 5] : p === 'end' ? [0, 6] : ALL_DAYS.slice();
+    render();
+  },
+  'tk-day'(el) {
+    const f = ui.taskForm;
+    const n = Number(el.dataset.n);
+    f.days = f.days.includes(n) ? f.days.filter((d) => d !== n) : [...f.days, n];
+    render();
+  },
+  'tk-cancel'() { ui.taskForm = null; render(); },
+  'tk-save'() { saveTaskForm(); },
+  'tk-delete'() {
+    const i = data.tasks.findIndex((y) => y.id === ui.taskForm.id);
+    if (i === -1) return;
+    const [removed] = data.tasks.splice(i, 1);
+    ui.taskForm = null;
+    save();
+    render();
+    toast(`Deleted ${removed.text}`, { undo: () => { data.tasks.splice(i, 0, removed); save(); render(); } });
   },
 
   // One-off checklist items
@@ -2438,30 +2723,10 @@ const actions = {
   },
 
   // More
-  async 'paste-plan'() {
-    let text = '';
-    try { text = await navigator.clipboard.readText(); } catch (e) { text = ''; }
-    if (!text) {
-      const ta = $('#plan-text');
-      if (ta) ta.focus();
-      toast('Couldn\'t read the clipboard. Long-press the box, choose Paste, then tap Import.', { ms: 4500 });
-      return;
-    }
-    ui.planDraft = text;
-    importPlanText(text);
-  },
-  'import-plan'() { importPlanText(($('#plan-text') || {}).value || ''); },
-  'example-plan'() {
-    const ex = examplePlan();
-    const existing = data.plans[ex.week];
-    if (existing && !/^Example Week/.test(existing.title) && !confirm(`This replaces your plan for the week of ${niceDate(ex.week)}. Continue?`)) return;
-    importPlanText(JSON.stringify(ex));
-  },
   'del-plan'(el) {
     const p = data.plans[el.dataset.week];
     if (!p || !confirm(`Delete the plan “${p.title}”?\n\nYour logged sets stay saved.`)) return;
     delete data.plans[el.dataset.week];
-    if (ui.planWeek === el.dataset.week) ui.planWeek = null;
     save();
     render();
   },
@@ -2484,6 +2749,16 @@ document.addEventListener('click', (e) => {
   if (fn) { e.preventDefault(); fn(el, e); }
 });
 
+// Boxes in the workout editor and the daily-task form.
+function wfInput(t) {
+  if (t.dataset.tk !== undefined && ui.taskForm) ui.taskForm[t.dataset.tk] = t.value;
+  if (!ui.wf) return;
+  if (t.dataset.wf) ui.wf[t.dataset.wf] = t.value;
+  const ex = t.dataset.wfx !== undefined && ui.wf.exercises[Number(t.dataset.wfx)];
+  if (ex) ex[t.dataset.k] = t.dataset.k === 'restSec' ? Number(t.value) : t.value;
+  const c = t.dataset.wfc !== undefined && ui.wf.cardio[Number(t.dataset.wfc)];
+  if (c) c[t.dataset.k] = t.value;
+}
 // Typing in a box: remember it, but don't redraw (so the keyboard stays open).
 document.addEventListener('input', (e) => {
   const t = e.target;
@@ -2493,7 +2768,7 @@ document.addEventListener('input', (e) => {
   if (t.dataset.exf && ui.exForm) ui.exForm[t.dataset.exf] = t.value;
   if (t.dataset.tf && ui.timeForm) ui.timeForm[t.dataset.tf] = t.value;
   if (t.dataset.bf && ui.blockForm) ui.blockForm[t.dataset.bf] = t.value;
-  if (t.id === 'plan-text') ui.planDraft = t.value;
+  wfInput(t);
 });
 // Finished typing in a box (you tapped away) or picked from a list: save it.
 document.addEventListener('change', (e) => {
@@ -2502,6 +2777,13 @@ document.addEventListener('change', (e) => {
   if (t.dataset.gf && ui.goalForm) ui.goalForm[t.dataset.gf] = t.value;
   if (t.dataset.exf && ui.exForm) ui.exForm[t.dataset.exf] = t.value;
   if (t.dataset.bf && ui.blockForm) ui.blockForm[t.dataset.bf] = t.value;
+  wfInput(t);
+  if (t.dataset.routine !== undefined) {
+    const k = t.dataset.routine;
+    if (t.value) data.routine[k] = t.value; else delete data.routine[k];
+    save();
+    toast(`${DOW[k]}: ${t.value ? workoutById(t.value).name : 'rest / nothing'} ✓`);
+  }
   if (t.dataset.tf && ui.timeForm) {
     ui.timeForm[t.dataset.tf] = t.value;
     if (t.dataset.tf === 'target') render(); // shows/hides the "No goal time" button
@@ -2538,13 +2820,13 @@ document.addEventListener('visibilitychange', () => {
   }
   if (timer.end) keepAwake(true);
   const typing = document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
-  if (!typing && !ui.cardioForm && !ui.goalForm && !ui.exForm && !ui.timeForm && !ui.blockForm) render();
+  if (!typing && !ui.cardioForm && !ui.goalForm && !ui.exForm && !ui.timeForm && !ui.blockForm && !ui.wf && !ui.taskForm) render();
 });
 // Keep "Now / Next" on the Today tab current: redraw once a minute (not while you're typing).
 setInterval(() => {
   if (ui.tab !== 'check' || ui.checkDate || document.visibilityState !== 'visible') return;
   const typing = document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
-  if (!typing && !ui.blockForm && !ui.weighOpen) render();
+  if (!typing && !ui.blockForm && !ui.weighOpen && !ui.taskForm) render();
 }, 60000);
 
 /* ---------- Start up ---------- */
